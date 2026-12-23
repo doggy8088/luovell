@@ -446,10 +446,10 @@ namespace MiniSoftware
                     switch (comparisonOperator)
                     {
                         case "==":
-                            checkStatement = btg != boolean;
+                            checkStatement = btg.Equals(boolean);
                             break;
                         case "!=":
-                            checkStatement = btg == boolean;
+                            checkStatement = !btg.Equals(boolean);
                             break;
                     }
 
@@ -467,6 +467,8 @@ namespace MiniSoftware
                 return intNumber;
             else if (DateTime.TryParse(value, out var date))
                 return date;
+            else if (bool.TryParse(value, out var boolean))
+                return boolean;
 
             return value;
         }
