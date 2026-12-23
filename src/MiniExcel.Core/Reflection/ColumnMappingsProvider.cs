@@ -58,7 +58,7 @@ internal static class ColumnMappingsProvider
         return SortMappings(mappings);
     }
 
-    private static List<MiniExcelColumnMapping?> SortMappings(List<MiniExcelColumnMapping?> mappings)
+    internal static List<MiniExcelColumnMapping?> SortMappings(List<MiniExcelColumnMapping?> mappings)
     {
         //TODO: need optimize performance
 
