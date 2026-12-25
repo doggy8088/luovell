@@ -37,6 +37,9 @@ internal static class WorksheetXml
         "/>");
 
     internal static string StartRow(int rowIndex) => $"<x:row r=\"{rowIndex}\">";
+    internal static string StartRow(int rowIndex, double? height) => height is { } ht
+        ? $"<x:row r=\"{rowIndex}\" ht=\"{ht.ToString(CultureInfo.InvariantCulture)}\" customHeight=\"1\">"
+        : StartRow(rowIndex);
     internal const string EndRow = "</x:row>";
     internal const string StartCols = "<x:cols>";
         
@@ -67,6 +70,24 @@ internal static class WorksheetXml
         };
     }
 
+    /// <summary>
+    /// A formula cell, with its cached result when <paramref name="cachedValue"/> is not null.
+    /// </summary>
+    internal static string FormulaCell(string cellReference, string? cellType, string styleIndex, string formula, string? cachedValue)
+    {
+        var type = cachedValue is null ? "" : $" t=\"{cellType}\"";
+        var value = cachedValue is null ? "" : $"<x:v>{XmlHelper.EncodeXml(cachedValue)}</x:v>";
+        return $"""<x:c r="{cellReference}"{type} s="{styleIndex}"><x:f>{XmlHelper.EncodeXml(formula)}</x:f>{value}</x:c>""";
+    }
+
     internal static string Autofilter(string dimensionRef) => $"<x:autoFilter ref=\"{dimensionRef}\" />";
+
+    internal static string StartDataValidations(int count) => $"<x:dataValidations count=\"{count}\">";
+    internal const string EndDataValidations = "</x:dataValidations>";
+
+    /// <param name="formula">The list, as the formula Excel expects (e.g. <c>"a,b,c"</c>), not yet escaped for XML</param>
+    internal static string ListValidation(string sqref, string formula, bool allowBlank)
+        => $"""<x:dataValidation type="list" allowBlank="{(allowBlank ? 1 : 0)}" showErrorMessage="1" sqref="{sqref}"><x:formula1>{XmlHelper.EncodeXml(formula)}</x:formula1></x:dataValidation>""";
     internal static string Drawing(int sheetIndex) => $"<x:drawing r:id=\"rDrawing{sheetIndex}\" />";
+    internal static string TableParts(int sheetIndex) => $"<x:tableParts count=\"1\"><x:tablePart r:id=\"rTable{sheetIndex}\" /></x:tableParts>";
 }

@@ -544,7 +544,7 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
             for (int i = 0; i < chars.Length; i++)
             {
                 _output.WriteLine($"{i}, {chars[i]}, {rows[i]}");
-                if (i is 13 or 9 or 10)
+                if (i is 9 or 10)
                     continue;
 
                 Assert.Equal(strings[i], rows[i]);
@@ -560,7 +560,7 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
             for (int i = 0; i < chars.Length; i++)
             {
                 _output.WriteLine($"{i}, {chars[i]}, {rows[i]}");
-                if (i is 13 or 9 or 10)
+                if (i is 9 or 10)
                     continue;
 
                 Assert.Equal(strings[i], rows[i]);
@@ -1044,10 +1044,10 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
     {
         using var path = AutoDeletingPath.Create();
         var tempSqlitePath = AutoDeletingPath.Create(Path.GetTempPath(), $"{Guid.NewGuid()}.db");
-        var connectionString = $"Data Source={tempSqlitePath};Version=3;";
+        var connectionString = $"Data Source={tempSqlitePath};Pooling=False";
 
-        using var connection = new SQLiteConnection(connectionString);
-        var reader = connection.ExecuteReader(@"select 1 Test1,2 Test2 union all select 3 , 4 union all select 5 ,6");
+        using var connection = new SqliteConnection(connectionString);
+        using var reader = connection.ExecuteReader(@"select 1 Test1,2 Test2 union all select 3 , 4 union all select 5 ,6");
         _excelExporter.Export(path.ToString(), reader);
         var rows = _excelImporter.Query(path.ToString(), true).ToList();
 
@@ -1611,10 +1611,12 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
         using var path = AutoDeletingPath.Create();
         using (var cn = Db.GetConnection())
         {
+            using var reader1 = cn.ExecuteReader("select 'v1' col1");
+            using var reader2 = cn.ExecuteReader("select 'v2' col1");
             var sheets = new Dictionary<string, object>
             {
-                { "sheet01", cn.ExecuteReader("select 'v1' col1") },
-                { "sheet02", cn.ExecuteReader("select 'v2' col1") }
+                { "sheet01", reader1 },
+                { "sheet02", reader2 }
             };
             var rows = _excelExporter.Export(path.ToString(), sheets);
             Assert.Equal(2, rows.Length);
@@ -1718,7 +1720,33 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
 
         var part = mode == StringStorageMode.Shared ? "xl/sharedStrings.xml" : "xl/worksheets/sheet1.xml";
         var xml = SheetHelper.GetZipFileContent(path.ToString(), part);
-        Assert.Contains($"<x:t xml:space=\"preserve\">{name}</x:t>", xml);
+        // CR is written as _x000D_, and GetZipFileContent writes the remaining \n as Environment.NewLine
+        Assert.Contains($"<x:t xml:space=\"preserve\">{name.Replace("\r", "_x000D_").Replace("\n", Environment.NewLine)}</x:t>", xml);
+    }
+
+    /// A carriage return, and _xHHHH_ sequences that share an underscore, are written so that they read back as exported
+    [Theory]
+    [InlineData("a\r\nb", "a_x000D_\nb", StringStorageMode.Inline)]
+    [InlineData("a\r\nb", "a_x000D_\nb", StringStorageMode.Shared)]
+    [InlineData("a\rb", "a_x000D_b", StringStorageMode.Inline)]
+    [InlineData("a\rb", "a_x000D_b", StringStorageMode.Shared)]
+    [InlineData("_x0041_x0042_", "_x005F_x0041_x005F_x0042_", StringStorageMode.Inline)]
+    [InlineData("_x0041_x0042_", "_x005F_x0041_x005F_x0042_", StringStorageMode.Shared)]
+    [InlineData("_x0041_", "_x005F_x0041_", StringStorageMode.Inline)]
+    [InlineData("_x0041_", "_x005F_x0041_", StringStorageMode.Shared)]
+    public void TestExportCarriageReturnAndEscapedUnderscores(string name, string encoded, StringStorageMode mode)
+    {
+        using var path = AutoDeletingPath.Create();
+        var value = new[] { new { Name = name } };
+        _excelExporter.Export(path.ToString(), value, configuration: new OpenXmlConfiguration { StringStorageMode = mode });
+
+        var part = mode == StringStorageMode.Shared ? "xl/sharedStrings.xml" : "xl/worksheets/sheet1.xml";
+        using var archive = ZipFile.OpenRead(path.ToString());
+        using var reader = new StreamReader(archive.GetEntry(part)!.Open());
+        Assert.Contains($">{encoded}</x:t>", reader.ReadToEnd());
+
+        var rows = _excelImporter.Query(path.ToString(), true).ToList();
+        Assert.Equal(name, (string)rows[0].Name);
     }
 
     /// Prefix and suffix blank space are hidden by Excel after FillTemplate - https://github.com/mini-software/MiniExcel/issues/295
@@ -2274,14 +2302,14 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
         {
             var xlsxPath = PathHelper.GetFile("xlsx/Test5x2.xlsx");
             using var tempSqlitePath = AutoDeletingPath.Create(Path.GetTempPath(), $"{Guid.NewGuid()}.db");
-            var connectionString = $"Data Source={tempSqlitePath};Version=3;";
+            var connectionString = $"Data Source={tempSqlitePath};Pooling=False";
 
-            using (var connection = new SQLiteConnection(connectionString))
+            using (var connection = new SqliteConnection(connectionString))
             {
                 connection.Execute("create table T (A varchar(20),B varchar(20));");
             }
 
-            using (var connection = new SQLiteConnection(connectionString))
+            using (var connection = new SqliteConnection(connectionString))
             {
                 connection.Open();
                 using (var transaction = connection.BeginTransaction())
@@ -2300,9 +2328,9 @@ public class MiniExcelGithubIssuesTests(ITestOutputHelper output)
 
             using var path = AutoDeletingPath.Create();
             var config = new OpenXmlConfiguration { AutoFilter = autoFilter };
-            using (var connection = new SQLiteConnection(connectionString))
+            using (var connection = new SqliteConnection(connectionString))
             {
-                using var command = new SQLiteCommand("select * from T", connection);
+                using var command = new SqliteCommand("select * from T", connection);
                 connection.Open();
                 using var reader = command.ExecuteReader();
                 _excelExporter.Export(path.ToString(), reader, configuration: config);
