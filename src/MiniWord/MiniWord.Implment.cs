@@ -430,26 +430,17 @@ namespace MiniSoftware
                     }
 
                     break;
-                case string stg:
+                case string text:
+                    var equal = bool.TryParse(text, out var left) && bool.TryParse(value, out var right)
+                        ? left == right
+                        : text == value;
                     switch (comparisonOperator)
                     {
                         case "==":
-                            checkStatement = stg == value;
+                            checkStatement = equal;
                             break;
                         case "!=":
-                            checkStatement = stg != value;
-                            break;
-                    }
-
-                    break;
-                case bool btg when bool.TryParse(value, out var boolean):
-                    switch (comparisonOperator)
-                    {
-                        case "==":
-                            checkStatement = btg.Equals(boolean);
-                            break;
-                        case "!=":
-                            checkStatement = !btg.Equals(boolean);
+                            checkStatement = !equal;
                             break;
                     }
 
@@ -467,8 +458,6 @@ namespace MiniSoftware
                 return intNumber;
             else if (DateTime.TryParse(value, out var date))
                 return date;
-            else if (bool.TryParse(value, out var boolean))
-                return boolean;
 
             return value;
         }

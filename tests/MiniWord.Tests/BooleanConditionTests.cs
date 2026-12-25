@@ -32,7 +32,20 @@ public class BooleanConditionTests
         Assert.Equal(expected ? "matched" : "", document.MainDocumentPart!.Document.InnerText);
     }
 
+    [Fact]
+    public async Task FalseComparedWithNullLiteralKeepsParagraph()
+    {
+        var template = WordTemplate.Create(WordTemplate.Paragraph("@if Disolved != NULL"),
+            WordTemplate.Paragraph("matched"), WordTemplate.Paragraph("@endif"));
+        var bytes = await WordTemplate.Render(template, new { Disolved = false }, true);
+        using var stream = new MemoryStream(bytes);
+        using var document = WordprocessingDocument.Open(stream, false);
+        Assert.Equal("matched", document.MainDocumentPart!.Document.InnerText);
+    }
+
     [Theory]
+    [InlineData(false, "!=", "NULL", true)]
+    [InlineData(false, "==", "NULL", false)]
     [InlineData(12, "==", "12", true)]
     [InlineData(12, ">", "10", true)]
     [InlineData(12, "<", "10", false)]
