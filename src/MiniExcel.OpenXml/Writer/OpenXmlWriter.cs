@@ -15,6 +15,9 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
     private readonly CompressionLevel _compressionLevel;
     private readonly List<SheetDto> _sheets = [];
     private readonly List<FileDto> _files = [];
+
+    // Table parts by sheet index, written once all sheets are done
+    private readonly Dictionary<int, string> _tables = [];
     
     private readonly string _sheetName;
     private readonly bool _printHeader;
@@ -88,10 +91,18 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
         await GenerateSharedStringsAsync(cancellationToken).ConfigureAwait(false);
         await GenerateDrawingRelsAsync(cancellationToken).ConfigureAwait(false);
         await GenerateDrawingsAsync(cancellationToken).ConfigureAwait(false);
+        await GenerateTablesAsync(cancellationToken).ConfigureAwait(false);
         await GenerateWorkbookAsync(false, cancellationToken).ConfigureAwait(false);
         await GenerateContentTypesAsync(cancellationToken).ConfigureAwait(false);
 
         return rowsWritten.ToArray();
+    }
+
+    // Table part names, ids and display names must be unique in the workbook, and the existing ones aren't read
+    private static void ThrowIfTableInExistingWorkbook(OpenXmlConfiguration configuration)
+    {
+        if (configuration.Table is not null)
+            throw new NotSupportedException("Tables can't be added when inserting a sheet into an existing workbook");
     }
 
     [CreateSyncVersion]
@@ -99,6 +110,7 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
     {
         if (!_configuration.FastMode)
             throw new InvalidOperationException("Insert requires fast mode to be enabled");
+        ThrowIfTableInExistingWorkbook(_configuration);
 
 #if NET10_0_OR_GREATER
         await using var disposableArchive = _archive.ConfigureAwait(false);
@@ -252,9 +264,11 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
             }
 
             _sheetStyleBuilderContext.UpdateFormatIds(mappings);
-            
+
+            var dropDowns = GetDropDownValidations(mappings!);
+
             int maxRowIndex;
-            var maxColumnIndex = mappings.Count(x => x is { ExcelIgnoreColumn: false });
+            var maxColumnIndex = mappings.Count(x => x is not { ExcelIgnoreColumn: true });
             long dimensionPlaceholderPostition = 0;
 
             await writer.WriteAsync(WorksheetXml.StartWorksheetWithRelationship, cancellationToken).ConfigureAwait(false);
@@ -292,7 +306,7 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
             var currentRowIndex = 0;
             if (_printHeader)
             {
-                await PrintHeaderAsync(writer, mappings!, cancellationToken).ConfigureAwait(false);
+                await PrintHeaderAsync(writer, mappings!, _configuration.StyleOptions.HeaderStyle?.RowHeight, cancellationToken).ConfigureAwait(false);
                 currentRowIndex++;
             }
 
@@ -333,12 +347,26 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
 
             await writer.WriteAsync(WorksheetXml.EndSheetData, cancellationToken).ConfigureAwait(false);
 
-            if (_configuration.AutoFilter)
+            // A sheet can't have its own autofilter on top of a table's
+            var table = _configuration.Table is { } tableOptions ? GetTableXml(tableOptions, mappings, maxRowIndex, maxColumnIndex) : null;
+            if (_configuration.AutoFilter && _configuration.Table is null)
             {
                 await writer.WriteAsync(WorksheetXml.Autofilter(GetDimensionRef(maxRowIndex, maxColumnIndex)), cancellationToken).ConfigureAwait(false);
             }
 
+            // The rows are known only now, and the element has to follow autoFilter and precede drawing
+            var firstDataRowIndex = _printHeader ? 2 : 1;
+            if (dropDowns is not null && maxRowIndex >= firstDataRowIndex)
+            {
+                await writer.WriteAsync(GetDataValidations(dropDowns, firstDataRowIndex, maxRowIndex), cancellationToken).ConfigureAwait(false);
+            }
+
             await writer.WriteAsync(WorksheetXml.Drawing(_currentSheetIndex), cancellationToken).ConfigureAwait(false);
+            if (table is not null)
+            {
+                _tables[_currentSheetIndex] = table;
+                await writer.WriteAsync(WorksheetXml.TableParts(_currentSheetIndex), cancellationToken).ConfigureAwait(false);
+            }
             await writer.WriteAsync(WorksheetXml.EndWorksheet, cancellationToken).ConfigureAwait(false);
 
             if (_archive.Mode == ZipArchiveMode.Update && dimensionPlaceholderPostition != 0)
@@ -357,6 +385,7 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
         }
         finally
         {
+            (writeAdapter as IDisposable)?.Dispose();
 #if !SYNC_ONLY
             if (asyncWriteAdapter is IAsyncDisposable asyncDisposable)
             {
@@ -416,10 +445,10 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
     }
 
     [CreateSyncVersion]
-    private static async Task PrintHeaderAsync(MiniExcelStreamWriter writer, List<MiniExcelColumnMapping?> mappings, CancellationToken cancellationToken = default)
+    private static async Task PrintHeaderAsync(MiniExcelStreamWriter writer, List<MiniExcelColumnMapping?> mappings, double? rowHeight, CancellationToken cancellationToken = default)
     {
         const int yIndex = 1;
-        await writer.WriteAsync(WorksheetXml.StartRow(yIndex), cancellationToken).ConfigureAwait(false);
+        await writer.WriteAsync(WorksheetXml.StartRow(yIndex, rowHeight), cancellationToken).ConfigureAwait(false);
 
         var xIndex = 1;
         foreach (var map in mappings)
@@ -442,6 +471,12 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
     [CreateSyncVersion]
     private async Task WriteCellAsync(MiniExcelStreamWriter writer, int rowIndex, int cellIndex, object? value, MiniExcelColumnMapping? columnMapping, ExcelColumnWidthCollection? widthCollection, CancellationToken cancellationToken = default)
     {
+        var cellValueOverride = value as OpenXmlCellValue;
+        if (cellValueOverride is not null)
+        {
+            value = cellValueOverride.Value;
+        }
+
         if (columnMapping?.CustomFormatter is { } formatter)
         {
             try
@@ -457,6 +492,12 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
         var columnReference = CellReferenceConverter.GetCellFromCoordinates(cellIndex, rowIndex);
         var valueIsNull = value is null or DBNull || (_configuration.WriteEmptyStringAsNull && value is "");
 
+        if (cellValueOverride is not null)
+        {
+            await WriteCellValueOverrideAsync(writer, columnReference, rowIndex, cellIndex, value, valueIsNull, cellValueOverride, columnMapping, widthCollection, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         if (_configuration.EnableWriteNullValueCell && valueIsNull)
         {
             await writer.WriteAsync(WorksheetXml.EmptyCell(columnReference, RegularCellStyleIndex), cancellationToken).ConfigureAwait(false);
@@ -467,25 +508,82 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
         var (styleIndex, dataType, cellValue) = GetCellValue(rowIndex, cellIndex, value, columnMapping, valueIsNull);
         widthCollection?.AdjustWidth(cellIndex, cellValue);
 
-        if (_configuration.StringStorageMode == StringStorageMode.Shared && 
-            dataType == ExcelDataTypes.SharedString 
-            && cellValue is not null)
-        {
-            if (_sharedStrings.TryGetValue(cellValue, out var sharedStringIndex))
-            {
-                cellValue = sharedStringIndex.ToString();
-            }
-            else
-            {
-                var count = _sharedStrings.Count;
-                _sharedStrings[cellValue] = count;
-                cellValue = count.ToString();
-            }
-        }
-
         /*Prefix and suffix blank space will lost after SaveAs #294*/
         var preserveSpace = XmlHelper.HasLeadingOrTrailingWhiteSpace(cellValue);
+        cellValue = GetSharedStringIndexIfNeeded(dataType, cellValue);
         await writer.WriteAsync(WorksheetXml.Cell(columnReference, dataType, styleIndex, cellValue, preserveSpace: preserveSpace, columnType: columnType), cancellationToken).ConfigureAwait(false);
+    }
+
+    [CreateSyncVersion]
+    private async Task WriteCellValueOverrideAsync(MiniExcelStreamWriter writer, string columnReference, int rowIndex, int cellIndex, object? value, bool valueIsNull, OpenXmlCellValue cell, MiniExcelColumnMapping? columnMapping, ExcelColumnWidthCollection? widthCollection, CancellationToken cancellationToken)
+    {
+        var numberFormat = cell.NumberFormat;
+        if (numberFormat is not null && !new OpenXmlNumberFormatHelper(numberFormat).IsValid)
+            throw new InvalidOperationException($"The number format '{numberFormat}' of cell {columnReference} is not valid.");
+
+        // The cell's number format replaces the column's, so the value is converted without the column mapping.
+        // The declared type of the column says nothing about a wrapped value, so its runtime type is used.
+        var (styleIndex, dataType, cellValue) = valueIsNull
+            ? (DefaultCellStyleIndex, null, null)
+            : GetCellValue(rowIndex, cellIndex, value!, numberFormat is null ? columnMapping : null, false, useRuntimeType: true);
+
+        if (numberFormat is not null || cell.Style.FontColor is not null)
+        {
+            // Without a number format of its own, the cell keeps the one it would have had
+            var builtInNumberFormatId = 0;
+            if (numberFormat is null)
+            {
+                if (columnMapping?.ExcelFormat is not null && columnMapping.ExcelFormatId != -1 && styleIndex == columnMapping.ExcelFormatId.ToString())
+                    numberFormat = columnMapping.ExcelFormat;
+                else if (styleIndex == DateCellStyleIndex)
+                    builtInNumberFormatId = 14;
+                else if (styleIndex == TimeCellStyleIndex)
+                    builtInNumberFormatId = 21;
+            }
+
+            styleIndex = _sheetStyleBuilderContext.GetCellFormatIndex(numberFormat, builtInNumberFormatId, cell.Style.FontColor).ToString();
+        }
+
+        if (cellValue is not null)
+            widthCollection?.AdjustWidth(cellIndex, cellValue);
+
+        if (cell.Formula is { } formula)
+        {
+            if (formula.StartsWith("="))
+                formula = formula.Substring(1);
+
+            var resultType = dataType is ExcelDataTypes.Numeric or ExcelDataTypes.Boolean ? dataType : ExcelDataTypes.CalculatedString;
+            await writer.WriteAsync(WorksheetXml.FormulaCell(columnReference, resultType, styleIndex, formula, cellValue), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (cellValue is null)
+        {
+            await writer.WriteAsync(WorksheetXml.EmptyCell(columnReference, styleIndex), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // A formula column writes the value as the cell's formula, so it is never a shared string
+        var columnType = columnMapping?.ExcelColumnType ?? ColumnType.Value;
+        var preserveSpace = XmlHelper.HasLeadingOrTrailingWhiteSpace(cellValue);
+        if (columnType != ColumnType.Formula)
+            cellValue = GetSharedStringIndexIfNeeded(dataType, cellValue);
+
+        await writer.WriteAsync(WorksheetXml.Cell(columnReference, dataType, styleIndex, cellValue, preserveSpace, columnType), cancellationToken).ConfigureAwait(false);
+    }
+
+    private string GetSharedStringIndexIfNeeded(string? dataType, string cellValue)
+    {
+        if (_configuration.StringStorageMode != StringStorageMode.Shared || dataType != ExcelDataTypes.SharedString)
+            return cellValue;
+
+        if (!_sharedStrings.TryGetValue(cellValue, out var sharedStringIndex))
+        {
+            sharedStringIndex = _sharedStrings.Count;
+            _sharedStrings[cellValue] = sharedStringIndex;
+        }
+
+        return sharedStringIndex.ToString();
     }
 
     [CreateSyncVersion]
@@ -513,7 +611,7 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
     {
         SheetStyleBuilderBase builder = _configuration.TableStyles switch
         {
-            TableStyles.None => new MinimalSheetStyleBuilder(_sheetStyleBuilderContext),
+            TableStyles.None => new MinimalSheetStyleBuilder(_sheetStyleBuilderContext, _configuration.StyleOptions),
             TableStyles.Default => new DefaultSheetStyleBuilder(_sheetStyleBuilderContext, _configuration.StyleOptions),
             _ => throw new InvalidEnumArgumentException(nameof(_configuration.TableStyles), (int)_configuration.TableStyles, typeof(TableStyles))
         };
@@ -564,6 +662,16 @@ internal sealed partial class OpenXmlWriter : IMiniExcelWriter
             ExcelContentTypes.Drawing,
             ExcelXml.DefaultDrawing(drawing),
             cancellationToken).ConfigureAwait(false);
+    }
+
+    [CreateSyncVersion]
+    private async Task GenerateTablesAsync(CancellationToken cancellationToken)
+    {
+        foreach (var (sheetIndex, table) in _tables)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await CreateZipEntryAsync(ExcelFileNames.Table(sheetIndex), ExcelContentTypes.Table, table, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     [CreateSyncVersion]

@@ -12,6 +12,18 @@ public class MiniExcelColumnAttribute : MiniExcelAttributeBase
     public bool Hidden { get; set; }
     public bool Ignore { get; set; }
 
+    /// <summary>
+    /// Writes the allowed values of an enum or bool column as an Excel drop-down list (a list data validation) over the exported data rows of the column. It is off by default.
+    /// </summary>
+    /// <remarks>
+    /// The setting is ignored, without an error, on a column of any other type and on the columns of dictionary, DataTable and DataReader sources, whose type is not known.
+    /// The export throws an <see cref="Exceptions.InvalidMappingException"/> when the column cannot be offered as a single-choice list:
+    /// for a [Flags] enum, a <see cref="DynamicExcelColumn.CustomFormatter"/> on the column, an enum member with an empty, blank, or whitespace-padded Description, two enum members with different values and the same text,
+    /// an item that contains a comma, or a list longer than the 255 characters Excel documents for it.
+    /// A <see cref="DynamicExcelColumn"/> replaces the attribute of its property as a whole, so it has to set this property again to keep the drop-down.
+    /// </remarks>
+    public bool DropDown { get; set; }
+
     internal int FormatId { get; private set; } = -1;
     public double Width { get; set; } = 8.42857143;
     public ColumnType Type { get; set; } = ColumnType.Value;

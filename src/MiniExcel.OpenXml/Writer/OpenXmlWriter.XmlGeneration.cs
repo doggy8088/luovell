@@ -1,3 +1,4 @@
+using MiniExcelLib.Core.Exceptions;
 using static MiniExcelLib.Core.Helpers.ImageHelper;
 
 namespace MiniExcelLib.OpenXml.Writer;
@@ -10,9 +11,122 @@ internal partial class OpenXmlWriter
     private const string DateCellStyleIndex = "3";
     private const string FillCellStyleIndex = "4";
     private const string TimeCellStyleIndex = "5";
-    
+
+    // The length Excel documents as the limit of an inline list (a literal list in a data validation). Excel does not always enforce it when it opens a file, but a longer list is not guaranteed to be accepted.
+    private const int MaxInlineListLength = 255;
+
     private readonly Dictionary<string, string> _zipContentsMap = [];
     private readonly Dictionary<string, int> _sharedStrings = [];
+
+    /// <summary>
+    /// The text a cell holds for an enum member, which is also what the drop-down offers and what the reader maps back to the member.
+    /// </summary>
+    private static string GetEnumMemberText(FieldInfo member) => member.GetCustomAttribute<DescriptionAttribute>()?.Description ?? member.Name;
+
+    /// <summary>
+    /// The drop-down lists to write for the enum and bool columns that opted in, or null when there is none.
+    /// It is resolved as soon as the columns are known, so an invalid list fails the export before any row is written.
+    /// What the export has already created at that point (the file, the first entries of the archive) is not rolled back, as for any other mapping error.
+    /// </summary>
+    private static List<(int ColumnIndex, string Formula, bool AllowBlank)>? GetDropDownValidations(List<MiniExcelColumnMapping?> mappings)
+    {
+        List<(int, string, bool)>? validations = null;
+
+        for (var i = 0; i < mappings.Count; i++)
+        {
+            if (mappings[i] is not { ExcelDropDown: true } map || GetDropDownFormula(map) is not { } formula)
+                continue;
+
+            validations ??= [];
+            validations.Add((i + 1, formula, map.Nullable));
+        }
+
+        return validations;
+    }
+
+    /// <returns>The list as the formula Excel expects, or null when the column is neither an enum nor a bool</returns>
+    /// <exception cref="InvalidMappingException">The column is an enum or a bool, but cannot be offered as a list</exception>
+    private static string? GetDropDownFormula(MiniExcelColumnMapping map)
+    {
+        var member = map.MemberAccessor.MemberInfo;
+        var type = map.ExcludeNullableType;
+        var items = new List<string>();
+
+        if (type == typeof(bool))
+        {
+            items.Add("TRUE");
+            items.Add("FALSE");
+        }
+        else if (type.IsEnum)
+        {
+            var itemOwners = new Dictionary<string, FieldInfo>();
+
+            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                var text = GetEnumMemberText(field);
+
+                // Excel marks the cell of such a member as invalid against its own list, and the reader cannot map an empty cell back to it
+                if (string.IsNullOrWhiteSpace(text))
+                    throw new InvalidMappingException($"DropDown on {member.Name} is not supported: the member {type.Name}.{field.Name} has an empty text (its Description is empty or blank), which cannot be offered as an item of the list.", member.DeclaringType, member);
+
+                // Excel does not match the cell of a member whose text ends with whitespace against the list (the cell is flagged invalid). It keeps a leading one, but a picked item may come back without it.
+                if (char.IsWhiteSpace(text[0]) || char.IsWhiteSpace(text[text.Length - 1]))
+                    throw new InvalidMappingException($"DropDown on {member.Name} is not supported: the text \"{text}\" of the member {type.Name}.{field.Name} starts or ends with whitespace, which Excel does not keep reliably in an item of the list, so the cell holding it would not match the list.", member.DeclaringType, member);
+
+                if (itemOwners.TryGetValue(text, out var owner))
+                {
+                    // The reader maps a text back to the first member that has it, so the other one could never be picked. Members that share a value (aliases) are the same choice.
+                    if (!Equals(owner.GetRawConstantValue(), field.GetRawConstantValue()))
+                        throw new InvalidMappingException($"DropDown on {member.Name} is not supported: the members {type.Name}.{owner.Name} and {type.Name}.{field.Name} have different values but the same text \"{text}\", so a picked item could not be read back as the member it was meant for.", member.DeclaringType, member);
+
+                    continue;
+                }
+
+                itemOwners.Add(text, field);
+                items.Add(text);
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        // The cells of a [Flags] enum can hold a combination of members, which is not an item of the list
+        if (type.IsEnum && type.IsDefined(typeof(FlagsAttribute), false))
+            throw new InvalidMappingException($"DropDown on {member.Name} is not supported: {type.Name} is a [Flags] enum, and a combination of its members cannot be chosen from a single-choice list.", member.DeclaringType, member);
+
+        // The formatter turns the value of every cell into something else, but the list is made of the unformatted values
+        if (map.CustomFormatter is not null)
+            throw new InvalidMappingException($"DropDown on {member.Name} is not supported together with a CustomFormatter: the cells hold the formatted values, which the list does not offer.", member.DeclaringType, member);
+
+        foreach (var item in items)
+        {
+            if (item.IndexOf(',') >= 0)
+                throw new InvalidMappingException($"DropDown on {member.Name} is not supported: the item \"{item}\" contains a comma, which separates the items of an Excel inline list.", member.DeclaringType, member);
+        }
+
+        // A quote inside the quoted list is doubled
+        var list = string.Join(",", items).Replace("\"", "\"\"");
+        if (list.Length > MaxInlineListLength)
+            throw new InvalidMappingException($"DropDown on {member.Name} is not supported: its list is {list.Length} characters long, more than the {MaxInlineListLength} characters Excel documents for an inline list. Shorten the Description texts or remove DropDown.", member.DeclaringType, member);
+
+        return $"\"{list}\"";
+    }
+
+    private static string GetDataValidations(List<(int ColumnIndex, string Formula, bool AllowBlank)> validations, int firstRowIndex, int lastRowIndex)
+    {
+        var sb = new StringBuilder();
+        sb.Append(WorksheetXml.StartDataValidations(validations.Count));
+
+        foreach (var (columnIndex, formula, allowBlank) in validations)
+        {
+            var sqref = $"{CellReferenceConverter.GetCellFromCoordinates(columnIndex, firstRowIndex)}:{CellReferenceConverter.GetCellFromCoordinates(columnIndex, lastRowIndex)}";
+            sb.Append(WorksheetXml.ListValidation(sqref, formula, allowBlank));
+        }
+
+        sb.Append(WorksheetXml.EndDataValidations);
+        return sb.ToString();
+    }
     
     private IEnumerable<(SheetDto Sheet, object? Data)> GetSheets()
     {
@@ -155,7 +269,7 @@ internal partial class OpenXmlWriter
         return sb.ToString();
     }
 
-    private (string StyleIndex, string DataType, string? CellValue) GetCellValue(int rowIndex, int cellIndex, object value, MiniExcelColumnMapping? columnMapping, bool valueIsNull)
+    private (string StyleIndex, string DataType, string? CellValue) GetCellValue(int rowIndex, int cellIndex, object value, MiniExcelColumnMapping? columnMapping, bool valueIsNull, bool useRuntimeType = false)
     {
         if (valueIsNull)
             return (RegularCellStyleIndex, GetStringType(), string.Empty);
@@ -166,7 +280,7 @@ internal partial class OpenXmlWriter
             return (styleIndex, GetStringType(), str);
         }
 
-        var type = GetValueType(value, columnMapping);
+        var type = useRuntimeType ? Nullable.GetUnderlyingType(value.GetType()) ?? value.GetType() : GetValueType(value, columnMapping);
 
         if (columnMapping is { ExcelFormat: not null, ExcelFormatId: -1 } && value is IFormattable formattableValue)
         {
@@ -197,10 +311,7 @@ internal partial class OpenXmlWriter
             var name = Enum.GetName(type, value);
 
             if (!string.IsNullOrEmpty(name))
-            {
-                var descAttr = type.GetField(name)?.GetCustomAttribute<DescriptionAttribute>();
-                description = descAttr?.Description ?? name;
-            }
+                description = type.GetField(name) is { } field ? GetEnumMemberText(field) : name;
 
             description ??= value.ToString();
             return (RegularCellStyleIndex, GetStringType(), description);
@@ -399,6 +510,47 @@ internal partial class OpenXmlWriter
         return drawing.ToString();
     }
 
+    private static readonly Regex TableNameRegex = new(@"^[A-Za-z_\\][A-Za-z0-9_.]{0,254}\z");
+
+    // Names that Excel reads as R1C1 references, such as R, C, RC, R5 and R1C1
+    private static readonly Regex R1C1ReferenceRegex = new(@"^(R\d*C?\d*|C\d*)$", RegexOptions.IgnoreCase);
+
+    private static bool IsValidTableName(string name)
+        => TableNameRegex.IsMatch(name)
+           && !R1C1ReferenceRegex.IsMatch(name)
+           && !CellReferenceConverter.TryParseCellReference(name, out _, out _);
+
+    private string? GetTableXml(OpenXmlTableOptions options, List<MiniExcelColumnMapping?> mappings, int maxRowIndex, int maxColumnIndex)
+    {
+        // Null mappings are gaps between columns placed by index, which would leave a table column without a header
+        if (mappings.Any(m => m is null))
+            throw new NotSupportedException("A table needs adjacent columns, so it can't be used with column indexes that leave gaps");
+
+        if (maxColumnIndex == 0 || (!_printHeader && maxRowIndex == 0))
+            return null;
+
+        List<string> columnNames = _printHeader
+            ? [.. mappings.Where(m => !m!.ExcelIgnoreColumn).Select(m => m!.ExcelColumnName ?? "")]
+            : [.. Enumerable.Range(1, maxColumnIndex).Select(i => $"Column{i}")];
+
+        if (columnNames.Any(string.IsNullOrEmpty))
+            throw new InvalidOperationException("Table column names can't be empty");
+        if (columnNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() != columnNames.Count)
+            throw new InvalidOperationException("Table column names must be unique");
+
+        var name = options.Name is null ? $"Table{_currentSheetIndex}"
+            : _currentSheetIndex == 1 ? options.Name
+            : $"{options.Name}{_currentSheetIndex}";
+        if (!IsValidTableName(name))
+            throw new ArgumentException($"'{name}' is not a valid table name");
+
+        // A table needs at least one data row, so a header without data takes in the empty row below it
+        var lastRow = _printHeader ? Math.Max(maxRowIndex, 2) : maxRowIndex;
+        var reference = $"A1:{CellReferenceConverter.GetCellFromCoordinates(maxColumnIndex, lastRow)}";
+
+        return ExcelXml.Table(_currentSheetIndex, name, reference, _printHeader, columnNames, options);
+    }
+
     private (string WorkbookContents, string WorkbookRelsContents, Dictionary<int, string> SheetRelsContents) GenerateWorkbookItems()
     {
         var workbookContents = new StringBuilder();
@@ -414,7 +566,10 @@ internal partial class OpenXmlWriter
             workbookRelsContents.AppendLine(ExcelXml.WorksheetRelationship(sheetDto));
             
             //TODO: support multiple drawing
-            sheetsRelsDict.Add(sheetDto.SheetIdx, ExcelXml.DrawingRelationship(sheetId));
+            var sheetRels = ExcelXml.DrawingRelationship(sheetId);
+            if (_tables.ContainsKey(sheetDto.SheetIdx))
+                sheetRels += ExcelXml.TableRelationship(sheetDto.SheetIdx);
+            sheetsRelsDict.Add(sheetDto.SheetIdx, sheetRels);
         }
 
         return (workbookContents.ToString(), workbookRelsContents.ToString(), sheetsRelsDict);

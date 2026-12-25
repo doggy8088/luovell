@@ -38,14 +38,14 @@ public class MiniExcelGithubIssuesAsyncTests(ITestOutputHelper output)
     {
         using var path = AutoDeletingPath.Create();
         using var tempSqlitePath = AutoDeletingPath.Create(Path.GetTempPath(), $"{Guid.NewGuid()}.db");
-        var connectionString = $"Data Source={tempSqlitePath};Version=3;";
+        var connectionString = $"Data Source={tempSqlitePath};Pooling=False";
 
-        await using (var connection1 = new SQLiteConnection(connectionString))
+        await using (var connection1 = new SqliteConnection(connectionString))
         {
             await connection1.ExecuteAsync("CREATE TABLE test (id int PRIMARY KEY, name TEXT)");
         }
 
-        await using var connection2 = new SQLiteConnection(connectionString);
+        await using var connection2 = new SqliteConnection(connectionString);
         await using var reader = await connection2.ExecuteReaderAsync("SELECT * FROM test");
 
         var rowsWritten = await  _excelExporter.ExportAsync(path.ToString(), reader);
@@ -380,7 +380,7 @@ public class MiniExcelGithubIssuesAsyncTests(ITestOutputHelper output)
         for (int i = 0; i < chars.Length; i++)
         {
             _output.WriteLine($"{i}, {chars[i]}, {rows2[i]}");
-            if (i is not (9 or 10 or 13)) 
+            if (i is not (9 or 10))
                 Assert.Equal(strings[i], rows2[i]);
         }
 
@@ -394,7 +394,7 @@ public class MiniExcelGithubIssuesAsyncTests(ITestOutputHelper output)
         for (int i = 0; i < chars.Length; i++)
         {
             _output.WriteLine($"{i}, {chars[i]}, {rows[i]}");
-            if (i is not (13 or 9 or 10))
+            if (i is not (9 or 10))
                 Assert.Equal(strings[i], rows[i]);
         }
     }
@@ -744,9 +744,9 @@ public class MiniExcelGithubIssuesAsyncTests(ITestOutputHelper output)
     {
         using var path = AutoDeletingPath.Create();
         using var tempSqlitePath = AutoDeletingPath.Create(Path.GetTempPath(), $"{Guid.NewGuid()}.db");
-        var connectionString = $"Data Source={tempSqlitePath};Version=3;";
+        var connectionString = $"Data Source={tempSqlitePath};Pooling=False";
 
-        await using var connection = new SQLiteConnection(connectionString);
+        await using var connection = new SqliteConnection(connectionString);
         await using var reader = await connection.ExecuteReaderAsync("select 1 Test1,2 Test2 union all select 3 , 4 union all select 5 ,6");
 
         var rowsWritten = await  _excelExporter.ExportAsync(path.ToString(), reader);

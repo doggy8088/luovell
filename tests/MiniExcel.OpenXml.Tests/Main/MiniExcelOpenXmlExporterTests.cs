@@ -1,4 +1,5 @@
-﻿using ClosedXML.Excel;
+﻿using System.Xml.Linq;
+using ClosedXML.Excel;
 using MiniExcelLib.OpenXml.Tests.Utils;
 using MiniExcelLib.Tests.Common;
 using MiniExcelLib.Tests.Common.Utils;
@@ -71,6 +72,57 @@ public class MiniExcelOpenXmlExporterTests(ITestOutputHelper output)
         Assert.Equal("Test4", rows[0].Test4);
         Assert.Null(rows[0].Test5);
         Assert.Null(rows[0].Test6);
+    }
+
+    private sealed class RowWithColumnGap
+    {
+        [MiniExcelColumnIndex(0)] public int Id { get; set; }
+        [MiniExcelColumnIndex(2)] public int Count { get; set; }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ExportIncludesColumnGapsInWidthsAndFilter(bool autoWidth, bool useAsync)
+    {
+        using var stream = new MemoryStream();
+        var rows = new[] { new RowWithColumnGap { Id = 3, Count = 9 } };
+        var config = new OpenXmlConfiguration { FastMode = autoWidth, EnableAutoWidth = autoWidth };
+        if (useAsync)
+            await _excelExporter.ExportAsync(stream, rows, configuration: config);
+        else
+            _excelExporter.Export(stream, rows, configuration: config);
+
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        using var worksheet = archive.GetEntry("xl/worksheets/sheet1.xml")!.Open();
+        var sheet = XElement.Load(worksheet);
+        var ns = sheet.Name.Namespace;
+
+        var cell = Assert.Single(sheet.Descendants(ns + "c"), c => (string?)c.Attribute("r") == "C2");
+        Assert.Equal("9", cell.Element(ns + "v")?.Value);
+        if (autoWidth)
+            Assert.Contains(sheet.Descendants(ns + "col"), col => (int?)col.Attribute("min") == 3);
+        Assert.Equal("A1:C2", (string?)sheet.Element(ns + "autoFilter")?.Attribute("ref"));
+    }
+
+    [Fact]
+    public void FastModeBackfillsDimensionForIteratorWithColumnGap()
+    {
+        static IEnumerable<RowWithColumnGap> Rows()
+        {
+            yield return new RowWithColumnGap { Id = 3, Count = 9 };
+        }
+
+        using var stream = new MemoryStream();
+        _excelExporter.Export(stream, Rows(), configuration: new OpenXmlConfiguration { FastMode = true });
+
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        using var worksheet = archive.GetEntry("xl/worksheets/sheet1.xml")!.Open();
+        var sheet = XElement.Load(worksheet);
+        var dimension = sheet.Element(sheet.Name.Namespace + "dimension");
+        Assert.Equal("A1:C2", (string?)dimension?.Attribute("ref"));
     }
 
     [Fact]
@@ -505,14 +557,14 @@ public class MiniExcelOpenXmlExporterTests(ITestOutputHelper output)
         // Avoid SQL Insert Large Size Xlsx OOM
         var path = PathHelper.GetFile("xlsx/Test5x2.xlsx");
         var tempSqlitePath = AutoDeletingPath.Create(Path.GetTempPath(), $"{Guid.NewGuid()}.db");
-        var connectionString = $"Data Source={tempSqlitePath};Version=3;";
+        var connectionString = $"Data Source={tempSqlitePath};Pooling=False";
 
-        using (var connection = new SQLiteConnection(connectionString))
+        using (var connection = new SqliteConnection(connectionString))
         {
             connection.Execute("create table T (A varchar(20),B varchar(20));");
         }
 
-        using (var connection = new SQLiteConnection(connectionString))
+        using (var connection = new SqliteConnection(connectionString))
         {
             connection.Open();
             using (var transaction = connection.BeginTransaction())
@@ -528,7 +580,7 @@ public class MiniExcelOpenXmlExporterTests(ITestOutputHelper output)
             }
         }
 
-        using (var connection = new SQLiteConnection(connectionString))
+        using (var connection = new SqliteConnection(connectionString))
         {
             var result = connection.Query("select * from T");
             Assert.Equal(5, result.Count());
